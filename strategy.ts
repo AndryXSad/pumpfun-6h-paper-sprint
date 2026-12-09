@@ -85,6 +85,13 @@ function sellValue(tokens: bigint, vq: bigint, vt: bigint, rq: bigint): bigint {
 export function createStrategy(): Strategy {
   const coins = new Map<Pubkey, Coin>();
   const held = new Map<Pubkey, Held>();
+  /**
+   * Mints in the order their buys filled. The replay's seeded tx-failure draw is
+   * keyed on (batch seq, order index), so the reply's order decides which orders
+   * fail: exits must run in position-open order (fill order), not in the
+   * mint-sorted order the account report arrives in.
+   */
+  const openOrder: Pubkey[] = [];
 
   function hasPendingBuy(state: BotState, mint: Pubkey): boolean {
     for (const p of state.pending.values()) {
@@ -142,18 +149,32 @@ export function createStrategy(): Strategy {
         });
       }
 
-      // Drop tracking for positions the harness closed itself.
+      // Drop tracking for positions the harness closed itself, and record the
+      // order positions opened in (buy-fill order, for exit ordering).
       for (const f of batch.fills) {
         if (f.client_id.startsWith('_')) {
           held.delete(f.mint);
+          const i = openOrder.indexOf(f.mint);
+          if (i >= 0) openOrder.splice(i, 1);
+        } else if (f.side === 'buy' && f.status === 'filled' && !openOrder.includes(f.mint)) {
+          openOrder.push(f.mint);
+        } else if (f.side === 'sell' && f.status === 'filled' && !state.positions.has(f.mint)) {
+          const i = openOrder.indexOf(f.mint);
+          if (i >= 0) openOrder.splice(i, 1);
         }
       }
       for (const mint of [...held.keys()]) {
-        if (!state.positions.has(mint) && !hasPendingBuy(state, mint)) held.delete(mint);
+        if (!state.positions.has(mint) && !hasPendingBuy(state, mint)) {
+          held.delete(mint);
+          const i = openOrder.indexOf(mint);
+          if (i >= 0) openOrder.splice(i, 1);
+        }
       }
 
-      // Exits first.
-      for (const [mint, pos] of state.positions) {
+      // Exits first, in position-open order.
+      for (const mint of [...openOrder]) {
+        const pos = state.positions.get(mint);
+        if (pos === undefined) continue;
         if (orders.length >= cap) break;
         if (hasPendingSell(state, mint)) continue;
         const c = coins.get(mint);
