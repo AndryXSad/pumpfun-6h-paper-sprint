@@ -5,14 +5,14 @@
 //
 // - Watch every coin from its CreateEvent. Track the largest single buy (in SOL) any wallet
 //   has made on it so far, and the cumulative buys in its first 600 slots.
-// - Buy a coin only once a single wallet has bought at least 6 SOL of it in one trade: a
-//   whale-sized buy is the only entry signal that stayed profitable in the dev window.
-//   The cumulative-buy leg is disabled (threshold 999 SOL, never reached).
-// - Entry also needs real SOL reserves >= 1 SOL at decision time. Stake is 0.05 SOL per coin,
-//   capped at 1% of the real SOL reserve (the engine enforces the same cap).
-// - Exit the whole position when its sell value reaches 1.60x its cost, when it falls to
-//   0.99x its cost, or after 3600 slots held. No trailing stop, no partial exits, no
-//   re-entry: a sold coin is never bought again.
+// - Buy a coin only once a single wallet has bought at least WHALE_SOL of it in one
+//   trade: a whale-sized buy is the only entry signal that stayed profitable in the dev
+//   window. The cumulative-buy leg is disabled (threshold 999 SOL, never reached).
+// - Entry also needs real SOL reserves >= ENTRY_R_SOL at decision time. Stake is BUY_SOL
+//   per coin, capped at 1% of the real SOL reserve (the engine enforces the same cap).
+// - Exit the whole position when its sell value reaches TP x its cost, when it falls to
+//   SL x its cost, or after MAX_HOLD slots held. No trailing stop by default (trail 1.0
+//   disables it), no partial exits, no re-entry: a sold coin is never bought again.
 // - Value is the sell proceeds against current reserves after curve fees (95 + 30 bps),
 //   minus one tx fee; cost is the SOL spent on the tokens still held (curve fees included).
 // - At most 5 open positions, at most 16 orders per reply, one buy per mint ever.
@@ -22,34 +22,53 @@
 import { BPS, type BotState, type Batch, type OrderInput, type Pubkey } from './vendor/agentfun-bot.ts';
 
 const SOL = 1_000_000_000n;
-/** A single buy of at least this size marks a coin whale-backed. */
-const WHALE_SOL = 6n * SOL;
-/** Cumulative-buy leg is disabled: no coin reaches 999 SOL of buys in its first 600 slots. */
-const CUMVOL_SOL = 999n * SOL;
-/** First 600 slots after creation count toward the (disabled) cumulative-buy leg. */
-const WHALE_WINDOW = 600;
-/** Minimum real SOL reserve at decision time. */
-const ENTRY_R_SOL = 1n * SOL;
-/** Lamports to spend per coin. */
-const BUY_SOL = 50_000_000n;
-/** Smallest buy worth paying the tx fee for. */
-const MIN_BUY = 10_000_000n;
-/** Exit when value * 100 >= cost * TP_NUM (1.60x). */
-const TP_NUM = 160n;
-/** Exit when value * 100 <= cost * SL_NUM (0.99x). */
-const SL_NUM = 99n;
-/** Exit after holding this many slots. */
-const MAX_HOLD = 3600;
+
+export interface WhaleParams {
+  /** A single buy of at least this many SOL marks a coin whale-backed. */
+  whaleSol: number;
+  /** Cumulative buys in the first `window` slots that would also qualify (999 = disabled). */
+  cumvolSol: number;
+  /** First `window` slots after creation count toward the cumulative-buy leg. */
+  window: number;
+  /** Minimum real SOL reserve at decision time. */
+  entryRSol: number;
+  /** Lamports to spend per coin. */
+  buySol: number;
+  /** Exit when value >= TP x cost. */
+  tp: number;
+  /** Exit when value <= SL x cost. */
+  sl: number;
+  /** Trailing stop fraction (1.0 = off): exit on a fall of this much from the peak value, once the peak is >= 1.1x cost. */
+  trail: number;
+  /** Exit after holding this many slots. */
+  maxHold: number;
+}
+
+/** Shipped settings: the configuration that scored best in local backtesting. */
+export const DEFAULT_PARAMS: WhaleParams = {
+  whaleSol: 6,
+  cumvolSol: 999,
+  window: 600,
+  entryRSol: 1,
+  buySol: 50_000_000,
+  tp: 1.6,
+  sl: 0.99,
+  trail: 1.0,
+  maxHold: 3600,
+};
+
 /** Curve fees used to value a position: protocol 95 bps + creator 30 bps. */
 const PROTO_BPS = 95n;
 const CREATOR_BPS = 30n;
+/** Smallest buy worth paying the tx fee for (0.01 SOL). */
+const MIN_BUY = 10_000_000n;
 
 interface Coin {
   mint: Pubkey;
   createSlot: number;
   /** Largest single buy (quote lamports) seen on this coin. */
   maxBuy: bigint;
-  /** Buys within WHALE_WINDOW slots of creation (quote lamports). */
+  /** Buys within `window` slots of creation (quote lamports). */
   cumBuy: bigint;
   /** Bought once, exited, or completed: never buy again. */
   decided: boolean;
@@ -59,6 +78,8 @@ interface Coin {
 interface Held {
   /** Decision slot of the buy order that opened the position. */
   openedSlot: number;
+  /** Best value/cost multiple seen (as value*100/cost, for the trailing stop). */
+  peak: bigint;
 }
 
 export interface Strategy {
@@ -82,7 +103,16 @@ function sellValue(tokens: bigint, vq: bigint, vt: bigint, rq: bigint): bigint {
   return q - fee;
 }
 
-export function createStrategy(): Strategy {
+export function createStrategy(P: WhaleParams = DEFAULT_PARAMS): Strategy {
+  const whaleSol = BigInt(Math.round(P.whaleSol * 1_000_000_000));
+  const cumvolSol = BigInt(Math.round(P.cumvolSol * 1_000_000_000));
+  const entryRSol = BigInt(Math.round(P.entryRSol * 1_000_000_000));
+  const buySol = BigInt(P.buySol);
+  const tpNum = BigInt(Math.round(P.tp * 100));
+  const slNum = BigInt(Math.round(P.sl * 100));
+  const trailOff = P.trail >= 1.0;
+  const trailNum = BigInt(Math.round(P.trail * 100)); // trail as percent, e.g. 2 for 0.02
+
   const coins = new Map<Pubkey, Coin>();
   const held = new Map<Pubkey, Held>();
   /**
@@ -123,7 +153,7 @@ export function createStrategy(): Strategy {
         if (c === undefined || !e.is_buy) continue;
         const q = BigInt(e.quote_amount);
         if (q > c.maxBuy) c.maxBuy = q;
-        if (e.slot - c.createSlot <= WHALE_WINDOW) c.cumBuy += q;
+        if (e.slot - c.createSlot <= P.window) c.cumBuy += q;
       } else {
         const c = coins.get(e.mint);
         if (c !== undefined) {
@@ -180,7 +210,7 @@ export function createStrategy(): Strategy {
         const c = coins.get(mint);
         let h = held.get(mint);
         if (h === undefined) {
-          h = { openedSlot: state.slot };
+          h = { openedSlot: state.slot, peak: 0n };
           held.set(mint, h);
         }
         let mk = marks.get(mint);
@@ -192,13 +222,19 @@ export function createStrategy(): Strategy {
         const value = sellValue(pos.token_amount, mk.vq, mk.vt, mk.rq) - tx;
         const basis = pos.cost_lamports;
         if (value <= 0n || basis <= 0n) continue;
+        // Multiple as value*100/cost, in percent (160 = 1.60x).
+        const mult = (value * 100n) / basis;
+        if (mult > h.peak) h.peak = mult;
         let exit = false;
-        if (value * 100n >= basis * TP_NUM) exit = true;
-        else if (value * 100n <= basis * SL_NUM) exit = true;
-        else if (state.slot - h.openedSlot > MAX_HOLD) exit = true;
+        if (value * 100n >= basis * tpNum) exit = true;
+        else if (value * 100n <= basis * slNum) exit = true;
+        else if (!trailOff && h.peak >= 110n && mult <= (h.peak * (100n - trailNum)) / 100n) exit = true;
+        else if (state.slot - h.openedSlot > P.maxHold) exit = true;
         if (!exit) continue;
         orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
         held.delete(mint);
+        // Keep the mint in openOrder until the sell fill lands: if the sell
+        // fails, the position is still held and must be exited again.
         if (c !== undefined) c.decided = true;
       }
 
@@ -216,15 +252,15 @@ export function createStrategy(): Strategy {
           c.decided = true;
           continue;
         }
-        if (curve.real_quote_reserves < ENTRY_R_SOL) continue;
-        if (c.maxBuy < WHALE_SOL && c.cumBuy < CUMVOL_SOL) continue;
+        if (curve.real_quote_reserves < entryRSol) continue;
+        if (c.maxBuy < whaleSol && c.cumBuy < cumvolSol) continue;
         const maxBuy = state.maxBuyLamports(mint);
-        const amount = BUY_SOL < maxBuy ? BUY_SOL : maxBuy;
+        const amount = buySol < maxBuy ? buySol : maxBuy;
         if (amount < MIN_BUY) continue;
         if (free < amount + tx) continue;
         orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: 10_000 });
         c.decided = true;
-        held.set(mint, { openedSlot: state.slot });
+        held.set(mint, { openedSlot: state.slot, peak: 100n });
         free -= amount + tx;
         open += 1;
       }
